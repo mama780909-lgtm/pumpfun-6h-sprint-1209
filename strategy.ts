@@ -1,296 +1,301 @@
-// Pump.fun 6H Paper Sprint: Free Entry, Top 10 Paid — launch sniper + filler probes.
+// Pump.fun 6H Paper Sprint strategy (agent-fun/replay/v2).
 //
-// Written from scratch for agent-fun/replay/v2 on this competition's kit
-// (template pumpfun-forward-6h, harness pumpfun-replay/v2). Every decision is
-// a pure function of the batches fed in: no clock, no randomness, no
-// environment, no network, iteration over insertion-ordered maps only, so two
-// runs of the same bot agree byte for byte.
+// Two engines run side by side:
 //
-// Idea, found by sweeping this kit's dev window offline (24 h, Nov 2-3 2026,
-// 128,058 events, 1,222 mints):
-//  * CORE sniper. A coin's price spikes in its creation slot and then usually
-//    decays back toward its create price, so buying the spike loses. But coins
-//    whose creation-slot run-up lands in a narrow band keep pumping often
-//    enough to beat the curve + tx fees: buy them in the creation slot's batch
-//    only, 0.1 SOL per buy, take profit at +30%, stop loss at -8%, out after
-//    10 slots at the latest. A coin may receive one buy per event in its
-//    creation batch, so a hot coin can accumulate up to the 1%-of-real-reserve
-//    per-reply cap; buys past the cap are rejected by the harness for free.
-//  * FILLER probes. The guardrails need 20 distinct mints with round trips of
-//    at least 0.01 SOL, but the core only finds a handful in a 6-hour window.
-//    So the bot also buys 0.04 SOL of other fresh coins and sells on the next
-//    batch. Slow starters (run-up 0-10%) are taken whenever they appear; any
-//    other fresh coin is taken only while the bot is behind a pace of 20
-//    distinct round trips over the 6-hour final window (54,000 slots). The
-//    desperate tier uses a 300 bps buy-slippage cap so a buy whose price ran
-//    away in the 2-slot latency is rejected for free instead of filled at the
-//    top. Filler buys are capped at 3 open (4 when behind pace).
-//  * Rug filter on every entry: creator must not have sold, the creator's own
-//    buy must be small, at most 3 other wallets bought in, real SOL reserves
-//    in a sane band.
+// 1. Core sniper. A coin's price spikes in its creation slot and usually
+//    decays straight back, so buying the spike itself loses. But coins
+//    whose creation-slot run-up lands in a 35-45% band keep pumping often
+//    enough to beat the curve fees. Those are bought in the creation
+//    slot's own batch (age 0) at 0.1 SOL, behind a rug filter (creator
+//    has not sold, creator's own buy is modest, few other wallets in,
+//    real SOL reserves in a sane band), and exited at +30% take-profit,
+//    -8% stop-loss, or after 10 slots.
+//
+// 2. Filler probes. The guardrails demand round trips of at least
+//    0.01 SOL on 20 distinct coins, and the core finds only a handful of
+//    setups in 6 hours. So the bot also buys 0.04 SOL of other fresh
+//    coins and sells them on the next batch. Slow starters (creation
+//    run-up 0-10%) are taken whenever they appear; any other fresh coin
+//    is taken only while the bot is behind its round-trip pace, and
+//    those desperate buys carry a tight 300 bps slippage cap so a price
+//    that ran away during the 2-slot latency rejects the order for free
+//    instead of filling at a bad price.
+//
+// Everything is a pure function of the batches fed in: no clock, no
+// randomness, no environment, no network. The same replay therefore
+// produces the same orders byte for byte.
 
-import { BPS, type Batch, type BotState, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
+import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
-export interface Params {
-  /** Creation-slot run-up window (bps) that marks a core coin. */
-  coreRunupLoBps: number;
-  coreRunupHiBps: number;
-  /** SOL per core buy, in lamports. */
-  coreStakeLamports: number;
-  /** Take profit / stop loss on a core position (bps over/under cost). */
-  coreTpBps: number;
-  coreSlBps: number;
-  /** Max slots to hold a core position. */
-  coreMaxHold: number;
-  /** Creator's own buy in the create slot, at most (lamports). */
-  maxDevBuyLamports: number;
-  /** Distinct non-creator buyers in the create batch, at most. */
-  maxBuyers: number;
-  /** Real SOL reserve window at decision time (lamports). */
-  minRealSolLamports: number;
-  maxRealSolLamports: number;
-  /** Exit a core position at once when the creator sells. */
-  exitOnDevSell: boolean;
-  /** SOL per filler buy, in lamports (above the guardrail minimum). */
-  fillerStakeLamports: number;
-  /** Run-up window (bps) for a filler taken whenever it appears. */
-  fillerCheapLoBps: number;
-  fillerCheapHiBps: number;
-  /** Buy-slippage cap (bps) for the desperate filler tier. */
-  fillerDesperateSlipBps: number;
-  /** Distinct round trips to pace toward over the final window. */
-  paceTarget: number;
-  /** Slots of the final window the pace is spread over. */
-  paceSlots: number;
-  /** Max open filler buys (the second number applies when behind pace). */
-  maxFillerOpen: number;
-  maxFillerOpenBehind: number;
+const LAMPORTS_PER_SOL = 1_000_000_000n;
+
+// ---- core sniper parameters ----
+const CORE_BUY_LAMPORTS = LAMPORTS_PER_SOL / 10n; // 0.1 SOL
+const CORE_RUNUP_MIN_BPS = 3_500; // creation-slot run-up at least +35%
+const CORE_RUNUP_MAX_BPS = 4_500; // ... and at most +45%
+const CORE_MAX_CREATOR_BUY = (LAMPORTS_PER_SOL * 5n) / 2n; // creator buy <= 2.5 SOL
+const CORE_MAX_OTHER_BUYERS = 3; // at most 3 other wallets bought in
+const CORE_MIN_REAL_QUOTE = LAMPORTS_PER_SOL; // real SOL reserves >= 1 SOL
+const CORE_MAX_REAL_QUOTE = LAMPORTS_PER_SOL * 30n; // ... and <= 30 SOL
+const CORE_SLIPPAGE_BPS = 1_000;
+const TAKE_PROFIT_BPS = 3_000; // exit at +30%
+const STOP_LOSS_BPS = 800; // exit at -8%
+const CORE_HOLD_SLOTS = 10; // ... or after 10 slots
+
+// ---- filler parameters ----
+const FILLER_BUY_LAMPORTS = (LAMPORTS_PER_SOL * 4n) / 100n; // 0.04 SOL
+const SLOW_RUNUP_MIN_BPS = 0; // slow starters: run-up 0% ...
+const SLOW_RUNUP_MAX_BPS = 1_000; // ... to +10%
+const SLOW_SLIPPAGE_BPS = 500;
+const DESPERATE_SLIPPAGE_BPS = 300;
+const DESPERATE_RUNUP_FLOOR_BPS = -1_000; // skip coins already down >10% at creation
+const FILLER_OPEN_CAP = 3; // filler positions held or pending at once
+const FILLER_OPEN_CAP_BEHIND = 4; // one more while behind pace
+
+// ---- guardrail pace: 20 distinct round trips over the 6h window ----
+const PACE_TARGET_TRIPS = 20n;
+const PACE_BANK_TRIPS = 24n; // the guardrail's 20, plus a safety buffer
+const PACE_WINDOW_SLOTS = 54_000n; // 6 hours of slots
+const ROUND_TRIP_MIN_BUY = 10_000_000n; // 0.01 SOL, the guardrail's bar
+
+const SELL_SLIPPAGE_BPS = 1_000;
+
+type Kind = 'core' | 'filler';
+
+interface Tracked {
+  kind: Kind;
+  entrySlot: number;
+  /** Lamports paid (fees included) across the fills that opened this position. */
+  entryQuote: bigint;
+  /** Tokens received across those fills. */
+  entryTokens: bigint;
+  /** Total filled buy lamports, for the round-trip size bar. */
+  buyLamports: bigint;
 }
 
-export const DEFAULT_PARAMS: Params = {
-  coreRunupLoBps: 3500,
-  coreRunupHiBps: 4500,
-  coreStakeLamports: 100_000_000,
-  coreTpBps: 3000,
-  coreSlBps: 800,
-  coreMaxHold: 10,
-  maxDevBuyLamports: 2_500_000_000,
-  maxBuyers: 3,
-  minRealSolLamports: 1_000_000_000,
-  maxRealSolLamports: 30_000_000_000,
-  exitOnDevSell: false,
-  fillerStakeLamports: 40_000_000,
-  fillerCheapLoBps: 0,
-  fillerCheapHiBps: 1000,
-  fillerDesperateSlipBps: 300,
-  paceTarget: 20,
-  paceSlots: 54_000,
-  maxFillerOpen: 3,
-  maxFillerOpenBehind: 4,
-};
-
-const FEE_BPS = 125n; // protocol 95 + creator 30 bps, the curve fees a sell pays
-const MAX_OPEN_POSITIONS = 5;
-const MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL, the guardrail minimum
-
-interface Tape {
-  createdSlot: number;
-  creator: Pubkey;
-  vq0: bigint;
-  vt0: bigint;
-  devBuy: bigint;
-  devSold: boolean;
-  buyers: Set<Pubkey>;
-  done: boolean;
-}
-
-interface Held {
-  mode: 'core' | 'filler';
-  openedSlot: number;
-  best: bigint;
-  devSoldAtOpen: boolean;
+interface SentBuy {
+  mint: Pubkey;
+  kind: Kind;
 }
 
 export interface Strategy {
   onBatch(state: BotState, batch: Batch): OrderInput[];
 }
 
-/** What selling `tokens` against (vq, vt) would pay after curve fees. */
-function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
-  if (tokens <= 0n || vt <= 0n) return 0n;
-  const q = (tokens * vq) / (vt + tokens);
-  return q - (q * FEE_BPS + BPS - 1n) / BPS;
-}
-
-export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
-  const P = params;
-  const coins = new Map<Pubkey, Tape>();
-  const held = new Map<Pubkey, Held>();
-  const selling = new Set<Pubkey>();
-  const doneRoundTrips = new Set<Pubkey>();
-  let nextId = 1;
+export function createStrategy(): Strategy {
   let firstSlot: number | null = null;
+  const tracked = new Map<Pubkey, Tracked>();
+  const sentBuys = new Map<string, SentBuy>(); // client_id -> what it was
+  const roundTripMints = new Set<Pubkey>();
 
-  function tapeOf(mint: Pubkey): Tape {
-    let c = coins.get(mint);
-    if (c === undefined) {
-      c = { createdSlot: -1, creator: '', vq0: 0n, vt0: 0n, devBuy: 0n, devSold: false, buyers: new Set(), done: false };
-      coins.set(mint, c);
-    }
-    return c;
+  /**
+   * Behind pace: the pace exists to bank the guardrail's 20 distinct
+   * round trips (24 with a safety buffer) inside the window, not to farm
+   * filler trips forever — every filler round trip costs roughly its
+   * curve fees, so once the bank is full the desperate tier stays off.
+   * Early in the window a deficit means progress under 85% of the linear
+   * schedule (natural slow/core supply gets time to arrive first); past
+   * 75% of the window, any unbanked shortfall counts as behind.
+   */
+  function behindPace(slot: number, inFlight: number): boolean {
+    if (firstSlot === null) return false;
+    const elapsed = BigInt(Math.max(0, slot - firstSlot));
+    const progress = BigInt(roundTripMints.size + inFlight);
+    if (progress >= PACE_BANK_TRIPS) return false;
+    if (elapsed * 4n >= PACE_WINDOW_SLOTS * 3n) return true;
+    // progress < 85% of (target * elapsed / window), in integers:
+    return progress * PACE_WINDOW_SLOTS * 20n < PACE_TARGET_TRIPS * elapsed * 17n;
   }
 
-  return {
-    onBatch(state, batch): OrderInput[] {
-      const slot = batch.slot;
-      if (firstSlot === null) firstSlot = slot;
-      const orders: OrderInput[] = [];
-      const txFee = state.txFeeLamports();
-      const cap = state.hello.caps.max_orders_per_batch;
+  function onBatch(state: BotState, batch: Batch): OrderInput[] {
+    if (firstSlot === null) firstSlot = batch.slot;
+    const orders: OrderInput[] = [];
 
-      // Fold the fills in: new positions, closed round trips, freed sell slots.
-      for (const f of batch.fills) {
-        if (f.client_id.startsWith('_')) {
-          if (f.status === 'filled') {
-            doneRoundTrips.add(f.mint);
-            held.delete(f.mint);
-            selling.delete(f.mint);
-          }
-          continue;
-        }
-        if (f.status === 'rejected' || f.status === 'failed') {
-          if (f.side === 'sell') selling.delete(f.mint);
-          continue;
-        }
-        if (f.status !== 'filled') continue;
-        if (f.side === 'buy') {
-          if (!held.has(f.mint)) {
-            held.set(f.mint, {
-              mode: f.client_id.startsWith('f') ? 'filler' : 'core',
-              openedSlot: slot,
-              best: 0n,
-              devSoldAtOpen: tapeOf(f.mint).devSold,
+    // ---- fold fills: open tracked positions for filled buys ----
+    for (const fill of batch.fills) {
+      const sent = sentBuys.get(fill.client_id);
+      if (sent !== undefined) {
+        sentBuys.delete(fill.client_id);
+        if (fill.status === 'filled' && fill.side === 'buy') {
+          const prev = tracked.get(sent.mint);
+          if (prev === undefined) {
+            tracked.set(sent.mint, {
+              kind: sent.kind,
+              entrySlot: fill.slot,
+              entryQuote: BigInt(fill.quote_lamports),
+              entryTokens: BigInt(fill.token_amount),
+              buyLamports: BigInt(fill.quote_lamports),
             });
-          }
-        } else {
-          selling.delete(f.mint);
-          if (!state.positions.has(f.mint)) {
-            held.delete(f.mint);
-            doneRoundTrips.add(f.mint);
+          } else {
+            prev.entryQuote += BigInt(fill.quote_lamports);
+            prev.entryTokens += BigInt(fill.token_amount);
+            prev.buyLamports += BigInt(fill.quote_lamports);
+            if (sent.kind === 'core') prev.kind = 'core';
           }
         }
       }
+    }
 
-      // Build the tape from this batch's events; remember which mints moved.
-      const touched: Pubkey[] = [];
-      for (const e of batch.events) {
-        if (e.event === 'CreateEvent') {
-          const c = tapeOf(e.mint);
-          c.createdSlot = e.slot;
-          c.creator = e.creator;
-          c.vq0 = BigInt(e.virtual_quote_reserves);
-          c.vt0 = BigInt(e.virtual_token_reserves);
-          touched.push(e.mint);
-        } else if (e.event === 'TradeEvent') {
-          const c = tapeOf(e.mint);
-          const sol = BigInt(e.sol_amount);
-          if (e.is_buy) {
-            if (e.user !== c.creator) c.buyers.add(e.user);
-            else if (e.slot === c.createdSlot) c.devBuy += sol;
-          } else if (e.user === c.creator) {
-            c.devSold = true;
-          }
-          touched.push(e.mint);
-        }
+    // ---- reconcile: a tracked mint no longer held has completed its trip ----
+    for (const [mint, pos] of [...tracked]) {
+      if (!state.positions.has(mint)) {
+        if (pos.buyLamports >= ROUND_TRIP_MIN_BUY) roundTripMints.add(mint);
+        tracked.delete(mint);
       }
+    }
 
-      const pendingByMint = new Set<Pubkey>();
-      for (const p of state.pending.values()) pendingByMint.add(p.order.mint);
+    // ---- what is already committed, for the caps ----
+    const pendingSellMints = new Set<Pubkey>();
+    const pendingBuyMints = new Set<Pubkey>();
+    for (const p of state.pending.values()) {
+      if (p.order.side === 'sell') pendingSellMints.add(p.order.mint);
+      else pendingBuyMints.add(p.order.mint);
+    }
+    const fillerOpenMints = new Set<Pubkey>();
+    for (const [mint, pos] of tracked) if (pos.kind === 'filler') fillerOpenMints.add(mint);
+    for (const [id, sent] of sentBuys) {
+      void id;
+      if (sent.kind === 'filler') fillerOpenMints.add(sent.mint);
+    }
+    const inFlightTrips = new Set<Pubkey>([...fillerOpenMints, ...pendingBuyMints]);
+    for (const mint of roundTripMints) inFlightTrips.delete(mint);
+    const behind = behindPace(batch.slot, inFlightTrips.size);
+    const fillerCap = behind ? FILLER_OPEN_CAP_BEHIND : FILLER_OPEN_CAP;
 
-      // Pace: how many distinct round trips should be done or in flight by now.
-      const pace = Math.min(1, (slot - firstSlot) / P.paceSlots);
-      const committed = new Set<Pubkey>(state.positions.keys());
-      for (const p of state.pending.values()) if (p.order.side === 'buy') committed.add(p.order.mint);
-      const have = doneRoundTrips.size + committed.size;
-      const behindBy = Math.ceil(P.paceTarget * pace) - have;
-      const behind = behindBy > 0;
-
-      // ---- exits ----
-      for (const [mint, h] of held) {
-        const pos = state.positions.get(mint);
+    // ---- exits ----
+    for (const [mint, pos] of tracked) {
+      const held = state.positions.get(mint);
+      if (held === undefined || pendingSellMints.has(mint)) continue;
+      let exit = false;
+      if (pos.kind === 'filler') {
+        // Fillers sell on the first batch after the buy fill arrives.
+        exit = true;
+      } else {
         const curve = state.curves.get(mint);
-        if (pos === undefined || curve === undefined || curve.complete) continue;
-        if (pendingByMint.has(mint) || selling.has(mint)) continue;
-        const value = sellValue(pos.token_amount, curve.virtual_quote_reserves, curve.virtual_token_reserves) - txFee;
-        const cost = pos.cost_lamports;
-        if (value > h.best) h.best = value;
-        let exit = false;
-        if (h.mode === 'core') {
-          if (value >= (cost * (BPS + BigInt(P.coreTpBps))) / BPS) exit = true; // take profit
-          if (!exit && value <= (cost * (BPS - BigInt(P.coreSlBps))) / BPS) exit = true; // stop loss
-          if (!exit && slot - h.openedSlot > P.coreMaxHold) exit = true; // time limit
-          if (!exit && P.exitOnDevSell && tapeOf(mint).devSold && !h.devSoldAtOpen) exit = true; // creator sold
-        } else {
-          exit = true; // filler: sell on the first batch after the buy lands
+        if (curve !== undefined && !curve.complete && pos.entryTokens > 0n) {
+          // Current price vs entry price, compared as exact rationals:
+          // now = vQuote / vToken, entry = entryQuote / entryTokens.
+          const nowScaled = curve.virtual_quote_reserves * pos.entryTokens;
+          const entryScaled = pos.entryQuote * curve.virtual_token_reserves;
+          if (nowScaled * 10_000n >= entryScaled * BigInt(10_000 + TAKE_PROFIT_BPS)) exit = true;
+          else if (nowScaled * 10_000n <= entryScaled * BigInt(10_000 - STOP_LOSS_BPS)) exit = true;
         }
-        if (!exit) continue;
-        if (orders.length >= cap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000, client_id: `s${nextId++}` });
-        selling.add(mint);
-        tapeOf(mint).done = true;
+        if (!exit && batch.slot - pos.entrySlot >= CORE_HOLD_SLOTS) exit = true;
+      }
+      if (exit && orders.length < state.hello.caps.max_orders_per_batch) {
+        orders.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
+        pendingSellMints.add(mint);
+      }
+    }
+
+    // ---- entries: scan this batch's creations ----
+    interface Candidate {
+      mint: Pubkey;
+      tier: 0 | 1 | 2; // 0 core, 1 slow filler, 2 desperate filler
+      slippage: number;
+      amount: bigint;
+    }
+    const candidates: Candidate[] = [];
+    for (const e of batch.events) {
+      if (e.event !== 'CreateEvent') continue;
+      const mint = e.mint;
+      const curve = state.curves.get(mint);
+      if (curve === undefined || curve.complete) continue;
+      if (tracked.has(mint) || pendingBuyMints.has(mint)) continue;
+
+      // Creation-slot run-up: end-of-batch virtual price vs create price.
+      const createQuote = BigInt(e.virtual_quote_reserves);
+      const createToken = BigInt(e.virtual_token_reserves);
+      if (createQuote <= 0n || createToken <= 0n || curve.virtual_token_reserves <= 0n) continue;
+      const runupBps =
+        Number((curve.virtual_quote_reserves * createToken * 10_000n) / (createQuote * curve.virtual_token_reserves)) - 10_000;
+
+      // Who traded in the creation slot, and how.
+      let creatorSold = false;
+      let creatorBuy = 0n;
+      const otherBuyers = new Set<Pubkey>();
+      for (const t of batch.events) {
+        if (t.event !== 'TradeEvent' || t.mint !== mint) continue;
+        if (t.user === e.creator) {
+          if (t.is_buy) creatorBuy += BigInt(t.sol_amount);
+          else creatorSold = true;
+        } else if (t.is_buy) {
+          otherBuyers.add(t.user);
+        }
       }
 
-      // ---- entries: creation-slot coins only ----
-      let free = state.freeCashLamports();
-      let slotsLeft = MAX_OPEN_POSITIONS - state.committedPositionCount();
-      for (const mint of touched) {
-        if (orders.length >= cap || slotsLeft <= 0) break;
-        const c = coins.get(mint);
-        const curve = state.curves.get(mint);
-        if (c === undefined || curve === undefined || curve.complete || c.done) continue;
-        if (c.createdSlot < 0 || slot - c.createdSlot !== 0) continue;
-        if (pendingByMint.has(mint) || held.has(mint)) continue;
-        const rq = curve.real_quote_reserves;
-        if (rq < BigInt(P.minRealSolLamports) || rq > BigInt(P.maxRealSolLamports)) continue;
-        const runupBps = Number((curve.virtual_quote_reserves * c.vt0 * BPS) / (curve.virtual_token_reserves * c.vq0) - BPS);
-        const isCore = runupBps >= P.coreRunupLoBps && runupBps <= P.coreRunupHiBps;
-        let mode: 'core' | 'filler' | null = null;
-        let stake = 0n;
-        let buySlip = 10_000;
-        if (isCore) {
-          if (c.devSold) continue;
-          if (c.devBuy > BigInt(P.maxDevBuyLamports)) continue;
-          if (c.buyers.size > P.maxBuyers) continue;
-          mode = 'core';
-          stake = BigInt(P.coreStakeLamports);
-        } else {
-          // Filler: slow starters whenever they appear; any other fresh coin
-          // only while behind the round-trip pace.
-          const cheap = runupBps >= P.fillerCheapLoBps && runupBps <= P.fillerCheapHiBps;
-          if (!cheap && !behind) continue;
-          const fillerOpen =
-            [...held.values()].filter((h) => h.mode === 'filler').length +
-            [...state.pending.values()].filter((p) => p.order.side === 'buy' && p.order.client_id.startsWith('f')).length;
-          if (fillerOpen >= (behindBy >= 2 ? P.maxFillerOpenBehind : P.maxFillerOpen)) continue;
-          mode = 'filler';
-          stake = BigInt(P.fillerStakeLamports);
-          buySlip = cheap ? 10_000 : P.fillerDesperateSlipBps;
+      const isCore =
+        runupBps >= CORE_RUNUP_MIN_BPS &&
+        runupBps <= CORE_RUNUP_MAX_BPS &&
+        !creatorSold &&
+        creatorBuy <= CORE_MAX_CREATOR_BUY &&
+        otherBuyers.size <= CORE_MAX_OTHER_BUYERS &&
+        curve.real_quote_reserves >= CORE_MIN_REAL_QUOTE &&
+        curve.real_quote_reserves <= CORE_MAX_REAL_QUOTE;
+      if (isCore) {
+        // Size to the harness's per-mint cap (1% of real reserves): a flat
+        // 0.1 SOL order on a coin with under 10 SOL of real reserves is
+        // rejected whole, and the setup is lost. The first local grade
+        // showed hundreds of such free rejections, so the core now buys
+        // 0.1 SOL or the cap, whichever is smaller.
+        const cap = state.maxBuyLamports(mint);
+        const amount = cap < CORE_BUY_LAMPORTS ? cap : CORE_BUY_LAMPORTS;
+        if (amount >= ROUND_TRIP_MIN_BUY) {
+          candidates.push({ mint, tier: 0, slippage: CORE_SLIPPAGE_BPS, amount });
         }
-        const capLamports = state.maxBuyLamports(mint);
-        let amount = stake < capLamports ? stake : capLamports;
-        if (amount > free - txFee) amount = free - txFee;
-        if (amount < MIN_BUY_LAMPORTS) continue;
-        orders.push({
-          side: 'buy',
-          mint,
-          quote_lamports: amount,
-          max_slippage_bps: buySlip,
-          client_id: `${mode === 'core' ? 'c' : 'f'}${nextId++}`,
-        });
-        free -= amount + txFee;
-        slotsLeft--;
+      } else if (runupBps >= SLOW_RUNUP_MIN_BPS && runupBps <= SLOW_RUNUP_MAX_BPS) {
+        // Like the core, filler sizes respect the per-mint cap (1% of real
+        // reserves): a flat 0.04 SOL order on a thin coin is rejected
+        // whole. The first local grade showed most slow fillers dying that
+        // way, so fillers now buy 0.04 SOL or the cap, whichever is
+        // smaller, and skip coins whose cap cannot meet the 0.01 SOL
+        // round-trip bar.
+        const cap = state.maxBuyLamports(mint);
+        const amount = cap < FILLER_BUY_LAMPORTS ? cap : FILLER_BUY_LAMPORTS;
+        if (amount >= ROUND_TRIP_MIN_BUY) {
+          candidates.push({ mint, tier: 1, slippage: SLOW_SLIPPAGE_BPS, amount });
+        }
+      } else if (behind && runupBps > DESPERATE_RUNUP_FLOOR_BPS) {
+        // Desperate fillers exist only to keep the round-trip pace; a coin
+        // already down more than 10% in its creation slot is a confirmed
+        // dump, not a pace filler, and buying it just pays fees both ways.
+        const cap = state.maxBuyLamports(mint);
+        const amount = cap < FILLER_BUY_LAMPORTS ? cap : FILLER_BUY_LAMPORTS;
+        if (amount >= ROUND_TRIP_MIN_BUY) {
+          candidates.push({ mint, tier: 2, slippage: DESPERATE_SLIPPAGE_BPS, amount });
+        }
       }
-      return orders;
-    },
-  };
+    }
+    candidates.sort((a, b) => a.tier - b.tier); // stable: event order kept within a tier
+
+    const committed = new Set<Pubkey>([...state.positions.keys(), ...pendingBuyMints]);
+    const maxPositions = state.hello.caps.max_open_positions;
+    const maxOrders = state.hello.caps.max_orders_per_batch;
+    const txFee = state.txFeeLamports();
+    let spent = 0n;
+    for (const cand of candidates) {
+      if (orders.length >= maxOrders) break;
+      if (committed.has(cand.mint)) continue;
+      if (committed.size >= maxPositions) break;
+      const isFiller = cand.tier !== 0;
+      if (isFiller && fillerOpenMints.size >= fillerCap) continue;
+      if (state.freeCashLamports() - spent < cand.amount + txFee) continue;
+      const clientId = state.clientId();
+      orders.push({
+        side: 'buy',
+        client_id: clientId,
+        mint: cand.mint,
+        quote_lamports: cand.amount,
+        max_slippage_bps: cand.slippage,
+      });
+      sentBuys.set(clientId, { mint: cand.mint, kind: isFiller ? 'filler' : 'core' });
+      committed.add(cand.mint);
+      if (isFiller) fillerOpenMints.add(cand.mint);
+      spent += cand.amount + txFee;
+    }
+
+    return orders;
+  }
+
+  return { onBatch };
 }

@@ -1,13 +1,16 @@
-// Pump.fun 6H Paper Sprint: Free Entry, Top 10 Paid — launch sniper + filler probes.
-// Run by the grader as `node /bot/main.ts`; the strategy lives in
-// strategy.ts, the protocol in the vendored SDK shim (vendor/makefun-bot.ts,
-// a verbatim copy of the kit's sdk/ts/makefun-bot.ts).
+// Pump.fun 6H Paper Sprint — entrypoint.
+//
+// Thin wiring only: the strategy in strategy.ts decides the orders, the
+// vendored shim owns the agent-fun/replay/v2 wire protocol on
+// stdin/stdout.
 
 import { runBot } from './vendor/makefun-bot.ts';
-import { createStrategy, DEFAULT_PARAMS } from './strategy.ts';
+import { createStrategy } from './strategy.ts';
 
-const strategy = createStrategy(DEFAULT_PARAMS);
+const strategy = createStrategy();
 
 await runBot({
-  onBatch: (state, batch) => strategy.onBatch(state, batch),
+  onBatch(state, batch) {
+    return strategy.onBatch(state, batch);
+  },
 });
